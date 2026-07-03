@@ -1,0 +1,62 @@
+services:
+  api:
+    build:
+      context: .
+      target: api
+    env_file: .env
+    environment:
+      DATABASE_URL: sqlite:////app/data/app.db
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      - "8000:8000"
+    volumes:
+      - app-data:/app/data
+      - /mnt/data/label_project/data/ima:/app/input-images:ro
+      - /mnt/data/label_project/data/hf-cache:/root/.cache/huggingface
+    depends_on:
+      - redis
+      - minio
+
+  worker:
+    build:
+      context: .
+      target: worker-gpu
+    env_file: .env
+    environment:
+      DATABASE_URL: sqlite:////app/data/app.db
+      REDIS_URL: redis://redis:6379/0
+      NVIDIA_VISIBLE_DEVICES: "1"
+    volumes:
+      - app-data:/app/data
+      - /mnt/data/label_project/data/ima:/app/input-images:ro
+      - /mnt/data/label_project/data/hf-cache:/root/.cache/huggingface
+    gpus:
+      - driver: nvidia
+        device_ids:
+          - "1"
+        capabilities:
+          - gpu
+    depends_on:
+      - redis
+      - minio
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  minio:
+    image: minio/minio:RELEASE.2025-04-22T22-12-26Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio-data:/data
+
+volumes:
+  app-data:
+  minio-data:
