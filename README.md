@@ -14,7 +14,7 @@ uvicorn sam3_labeler.main:app --reload
 Default dev auth key is `dev-api-key`.
 
 ```bash
-curl -H "X-API-Key: dev-api-key" http://127.0.0.1:8000/health
+curl -H "X-API-Key: dev-api-key" http://127.0.0.1:18080/health
 ```
 
 Run a worker in another shell:

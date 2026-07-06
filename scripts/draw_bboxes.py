@@ -18,13 +18,18 @@ IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Draw bbox annotations on an image or a whole folder of images.")
     parser.add_argument("--image", required=True, help="Image file OR a directory of images.")
-    parser.add_argument("--txt", help="TXT file with x1 y1 x2 y2 per line (single-file mode only).")
+    parser.add_argument("--txt", help="TXT file with x1 y1 x2 y2 or class_id x1 y1 x2 y2 per line.")
     parser.add_argument("--json", help="Annotation JSON file OR a directory of JSON files.")
     parser.add_argument("--output", required=True, help="Output image file OR output directory (batch mode).")
+    parser.add_argument("--classes", help="Optional classes.txt mapping class_id to class name for TXT mode.")
     return parser.parse_args()
 
 
-def load_boxes(txt_path: str | None, json_path: str | None) -> list[tuple[list[float], str | None, float | None]]:
+def load_boxes(
+    txt_path: str | None,
+    json_path: str | None,
+    classes_path: str | None = None,
+) -> list[tuple[list[float], str | None, float | None]]:
     if json_path:
         payload = json.loads(Path(json_path).read_text(encoding="utf-8"))
         categories = {item["id"]: item["name"] for item in payload.get("categories", [])}
@@ -40,12 +45,32 @@ def load_boxes(txt_path: str | None, json_path: str | None) -> list[tuple[list[f
         return boxes
     if not txt_path:
         raise ValueError("Provide --txt or --json")
+    classes = load_classes(classes_path)
     boxes = []
     for line in Path(txt_path).read_text(encoding="utf-8").splitlines():
         parts = line.split()
-        if len(parts) >= 4:
+        if len(parts) >= 5:
+            class_id = int(float(parts[0]))
+            label = classes.get(class_id, str(class_id))
+            boxes.append(([float(value) for value in parts[1:5]], label, None))
+        elif len(parts) >= 4:
             boxes.append(([float(value) for value in parts[:4]], None, None))
     return boxes
+
+
+def load_classes(classes_path: str | None) -> dict[int, str]:
+    if not classes_path:
+        return {}
+    classes: dict[int, str] = {}
+    for line in Path(classes_path).read_text(encoding="utf-8").splitlines():
+        parts = line.split(maxsplit=1)
+        if not parts:
+            continue
+        if len(parts) == 1:
+            classes[len(classes)] = parts[0]
+            continue
+        classes[int(parts[0])] = parts[1]
+    return classes
 
 
 def draw_boxes(image_path: str, boxes: list[tuple[list[float], str | None, float | None]], output_path: str) -> None:
@@ -130,7 +155,7 @@ def main() -> int:
         return 0
 
     # Single-file mode (original behavior)
-    boxes = load_boxes(args.txt, args.json)
+    boxes = load_boxes(args.txt, args.json, args.classes)
     draw_boxes(args.image, boxes, args.output)
     print(f"wrote {args.output} boxes={len(boxes)}")
     return 0

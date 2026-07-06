@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -15,7 +16,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Label an image folder through the SAM3 Labeling API.")
     parser.add_argument("--input-dir", default="/mnt/data/label_project/data/ima")
     parser.add_argument("--output-dir", default="/mnt/data/label_project/data/labels")
-    parser.add_argument("--api-url", default="http://127.0.0.1:8000")
+    parser.add_argument("--api-url", default="http://127.0.0.1:18080")
     parser.add_argument("--api-key", default="dev-api-key")
     parser.add_argument("--prompt", action="append", default=None, help="Text prompt. Repeat for multiple prompts.")
     parser.add_argument(
@@ -39,6 +40,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--enqueue-delay", type=float, default=0.05)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--force", action="store_true", help="Re-run images even when JSON/TXT already exist.")
+    parser.add_argument(
+        "--lock-stale-seconds",
+        type=float,
+        default=86400.0,
+        help="Remove an output lock older than this many seconds before claiming an image.",
+    )
     return parser.parse_args()
 
 
@@ -133,13 +140,25 @@ def request_with_retries(client: httpx.Client, method: str, url: str, **kwargs) 
     raise RuntimeError("unreachable retry loop")
 
 
-def write_outputs(annotation: dict, json_path: Path, txt_path: Path, merge_class: str | None = "car") -> int:
+def write_outputs(
+    annotation: dict,
+    json_path: Path,
+    txt_path: Path,
+    class_names: list[str],
+    merge_class: str | None = "car",
+) -> int:
     json_path.parent.mkdir(parents=True, exist_ok=True)
     txt_path.parent.mkdir(parents=True, exist_ok=True)
     if merge_class:
         annotation = merge_annotations_to_single_class(annotation, merge_class)
-    json_path.write_text(json.dumps(annotation, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_text(json_path, json.dumps(annotation, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    class_ids = {name: index for index, name in enumerate(class_names)}
+    category_names = {
+        item.get("id"): item.get("name")
+        for item in annotation.get("categories", [])
+        if item.get("id") is not None and item.get("name")
+    }
     boxes = []
     for item in annotation.get("annotations", []):
         box = item.get("bbox_xyxy")
@@ -147,9 +166,81 @@ def write_outputs(annotation: dict, json_path: Path, txt_path: Path, merge_class
             x, y, width, height = item["bbox"]
             box = [x, y, x + width, y + height]
         if box:
-            boxes.append(" ".join(format_number(value) for value in box[:4]))
-    txt_path.write_text("\n".join(boxes) + ("\n" if boxes else ""), encoding="utf-8")
+            class_id = class_id_for_annotation(item, class_ids, category_names)
+            values = [str(class_id), *(format_number(value) for value in box[:4])]
+            boxes.append(" ".join(values))
+    atomic_write_text(txt_path, "\n".join(boxes) + ("\n" if boxes else ""), encoding="utf-8")
     return len(boxes)
+
+
+def atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> None:
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(content, encoding=encoding)
+    tmp_path.replace(path)
+
+
+def claim_output(output_dir: Path, image_path: Path, stale_seconds: float) -> Path | None:
+    lock_dir = output_dir / ".locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / f"{image_path.stem}.lock"
+
+    try:
+        lock_age = time.time() - lock_path.stat().st_mtime
+        if lock_age > stale_seconds:
+            lock_path.unlink()
+    except FileNotFoundError:
+        pass
+
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return None
+
+    with os.fdopen(fd, "w", encoding="utf-8") as lock_file:
+        lock_file.write(json.dumps({"pid": os.getpid(), "image": str(image_path), "claimed_at": time.time()}))
+    return lock_path
+
+
+def release_output(lock_path: Path | None) -> None:
+    if lock_path is None:
+        return
+    try:
+        lock_path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def class_id_for_annotation(item: dict, class_ids: dict[str, int], category_names: dict[object, str]) -> int:
+    prompt = item.get("prompt")
+    if prompt in class_ids:
+        return class_ids[prompt]
+
+    category_name = category_names.get(item.get("category_id"))
+    if category_name in class_ids:
+        return class_ids[category_name]
+
+    source_prompt = item.get("source_prompt")
+    if source_prompt in class_ids:
+        return class_ids[source_prompt]
+
+    return 0
+
+
+def resolve_class_names(prompts: list[str], merge_class: str | None) -> list[str]:
+    if merge_class:
+        return [merge_class]
+
+    class_names: list[str] = []
+    for prompt in prompts:
+        name = prompt.strip()
+        if name and name not in class_names:
+            class_names.append(name)
+    return class_names or ["object"]
+
+
+def write_classes_file(output_dir: Path, class_names: list[str]) -> None:
+    lines = [f"{index} {name}" for index, name in enumerate(class_names)]
+    atomic_write_text(output_dir / "classes.txt", "\n".join(lines) + "\n", encoding="utf-8")
 
 
 def merge_annotations_to_single_class(annotation: dict, class_name: str) -> dict:
@@ -196,11 +287,14 @@ def main() -> int:
     txt_dir = output_dir / "bbox_txt"
     prompts = args.prompt or ["product"]
     merge_class = args.merge_class.strip() or None
+    class_names = resolve_class_names(prompts, merge_class)
 
     images = list_images(input_dir, args.limit)
     if not images:
         print(f"No images found in {input_dir}", file=sys.stderr)
         return 1
+    output_dir.mkdir(parents=True, exist_ok=True)
+    write_classes_file(output_dir, class_names)
 
     headers = {"X-API-Key": args.api_key}
     completed = 0
@@ -230,6 +324,7 @@ def main() -> int:
                 json_dir=json_dir,
                 txt_dir=txt_dir,
                 prompts=prompts,
+                class_names=class_names,
                 merge_class=merge_class,
             )
             total_completed = skipped + completed
@@ -243,6 +338,11 @@ def main() -> int:
 
             for index, image_path in batch:
                 print(f"[{index}/{len(images)}] enqueue {image_path.name}", flush=True)
+                lock_path = claim_output(output_dir, image_path, args.lock_stale_seconds)
+                if lock_path is None:
+                    print(f"[{index}/{len(images)}] skip locked {image_path.name}", flush=True)
+                    skipped += 1
+                    continue
                 try:
                     image_id = upload_image(client, args.api_url, image_path)
                     job_id = create_job(
@@ -259,6 +359,7 @@ def main() -> int:
                             "image_path": image_path,
                             "job_id": job_id,
                             "deadline": time.monotonic() + args.timeout_seconds,
+                            "lock_path": lock_path,
                         }
                     )
                     if args.enqueue_delay > 0:
@@ -266,6 +367,7 @@ def main() -> int:
                 except Exception as exc:  # noqa: BLE001
                     failed += 1
                     write_error(json_dir, image_path, exc)
+                    release_output(lock_path)
                     print(f"[{index}/{len(images)}] failed enqueue {image_path.name}: {exc}", file=sys.stderr, flush=True)
 
             while jobs:
@@ -274,6 +376,7 @@ def main() -> int:
                     index = job["index"]
                     image_path = job["image_path"]
                     job_id = job["job_id"]
+                    lock_path = job["lock_path"]
                     try:
                         status_payload = get_job_status(client, args.api_url, job_id)
                         status = status_payload["status"]
@@ -283,13 +386,16 @@ def main() -> int:
                                 annotation,
                                 json_dir / f"{image_path.stem}.json",
                                 txt_dir / f"{image_path.stem}.txt",
+                                class_names,
                                 merge_class,
                             )
                             print(f"[{index}/{len(images)}] done boxes={box_count}", flush=True)
                             completed += 1
+                            release_output(lock_path)
                         elif status == "failed":
                             failed += 1
                             write_error(json_dir, image_path, RuntimeError(status_payload.get("error") or "job failed"))
+                            release_output(lock_path)
                             print(
                                 f"[{index}/{len(images)}] failed {image_path.name}: {status_payload.get('error')}",
                                 file=sys.stderr,
@@ -299,12 +405,14 @@ def main() -> int:
                             failed += 1
                             error = TimeoutError(f"job {job_id} timed out after {args.timeout_seconds} seconds")
                             write_error(json_dir, image_path, error)
+                            release_output(lock_path)
                             print(f"[{index}/{len(images)}] failed {image_path.name}: {error}", file=sys.stderr, flush=True)
                         else:
                             remaining.append(job)
                     except Exception as exc:  # noqa: BLE001
                         failed += 1
                         write_error(json_dir, image_path, exc)
+                        release_output(lock_path)
                         print(f"[{index}/{len(images)}] failed poll {image_path.name}: {exc}", file=sys.stderr, flush=True)
                 jobs = remaining
                 if jobs:
@@ -324,6 +432,7 @@ def run_streaming(
     json_dir: Path,
     txt_dir: Path,
     prompts: list[str],
+    class_names: list[str],
     merge_class: str | None,
 ) -> tuple[int, int]:
     max_pending = max(1, args.max_pending)
@@ -338,6 +447,10 @@ def run_streaming(
             index, image_path = pending_items[next_item]
             next_item += 1
             print(f"[{index}/{image_count}] enqueue {image_path.name}", flush=True)
+            lock_path = claim_output(Path(args.output_dir), image_path, args.lock_stale_seconds)
+            if lock_path is None:
+                print(f"[{index}/{image_count}] skip locked {image_path.name}", flush=True)
+                continue
             try:
                 image_id = upload_image(client, args.api_url, image_path)
                 job_id = create_job(
@@ -354,6 +467,7 @@ def run_streaming(
                         "image_path": image_path,
                         "job_id": job_id,
                         "deadline": time.monotonic() + args.timeout_seconds,
+                        "lock_path": lock_path,
                     }
                 )
                 if args.enqueue_delay > 0:
@@ -361,6 +475,7 @@ def run_streaming(
             except Exception as exc:  # noqa: BLE001
                 failed += 1
                 write_error(json_dir, image_path, exc)
+                release_output(lock_path)
                 print(f"[{index}/{image_count}] failed enqueue {image_path.name}: {exc}", file=sys.stderr, flush=True)
 
         if not jobs:
@@ -371,6 +486,7 @@ def run_streaming(
             index = job["index"]
             image_path = job["image_path"]
             job_id = job["job_id"]
+            lock_path = job["lock_path"]
             try:
                 status_payload = get_job_status(client, args.api_url, job_id)
                 status = status_payload["status"]
@@ -380,9 +496,11 @@ def run_streaming(
                         annotation,
                         json_dir / f"{image_path.stem}.json",
                         txt_dir / f"{image_path.stem}.txt",
+                        class_names,
                         merge_class,
                     )
                     completed += 1
+                    release_output(lock_path)
                     print(
                         f"[{index}/{image_count}] done boxes={box_count} "
                         f"pending={len(jobs) - 1} completed={completed} failed={failed}",
@@ -391,6 +509,7 @@ def run_streaming(
                 elif status == "failed":
                     failed += 1
                     write_error(json_dir, image_path, RuntimeError(status_payload.get("error") or "job failed"))
+                    release_output(lock_path)
                     print(
                         f"[{index}/{image_count}] failed {image_path.name}: {status_payload.get('error')}",
                         file=sys.stderr,
@@ -400,12 +519,14 @@ def run_streaming(
                     failed += 1
                     error = TimeoutError(f"job {job_id} timed out after {args.timeout_seconds} seconds")
                     write_error(json_dir, image_path, error)
+                    release_output(lock_path)
                     print(f"[{index}/{image_count}] failed {image_path.name}: {error}", file=sys.stderr, flush=True)
                 else:
                     remaining.append(job)
             except Exception as exc:  # noqa: BLE001
                 failed += 1
                 write_error(json_dir, image_path, exc)
+                release_output(lock_path)
                 print(f"[{index}/{image_count}] failed poll {image_path.name}: {exc}", file=sys.stderr, flush=True)
         jobs = remaining
         if jobs:
@@ -422,7 +543,7 @@ def run_streaming(
 def write_error(json_dir: Path, image_path: Path, exc: Exception) -> None:
     error_path = json_dir / f"{image_path.stem}.error.json"
     error_path.parent.mkdir(parents=True, exist_ok=True)
-    error_path.write_text(json.dumps({"image": str(image_path), "error": str(exc)}, indent=2), encoding="utf-8")
+    atomic_write_text(error_path, json.dumps({"image": str(image_path), "error": str(exc)}, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":
